@@ -1,5 +1,8 @@
 # yafca
 
+[![rust badge](https://img.shields.io/static/v1?label=Made%20with&message=Rust&logo=rust&labelColor=e82833&color=b11522)](https://www.rust-lang.org)
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
+
 > This project was completely AI generated... A lot of refactoring can be expected in the future during clean up.
 > At the current stage I can't say much about its quality so don't rely too much on it and be careful. For more see the [AI usage](#ai-usage) section.
 
