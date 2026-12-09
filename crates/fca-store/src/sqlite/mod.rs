@@ -10,163 +10,234 @@ mod recurring;
 mod transactions;
 mod transfers;
 
-use std::str::FromStr;
-
 use chrono::NaiveDate;
 use fca_core::{
     Account, Balance, Filter, NewRecurring, NewTransaction, NewTransfer, Recurring, Transaction,
     TransactionPatch,
 };
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-use sqlx::SqlitePool;
+use rusqlite::Connection;
 
 use crate::{InsertSummary, LabelCount, Store, StoreError};
 
+/// Schema migrations, applied in order. The schema version stored in
+/// `PRAGMA user_version` is the number of entries already applied.
+/// Only ever append to this list; never edit or reorder an entry.
+const MIGRATIONS: &[&str] = &[
+    include_str!("../../migrations/sqlite/0001_init.sql"),
+    include_str!("../../migrations/sqlite/0002_accounts_transfers.sql"),
+    include_str!("../../migrations/sqlite/0003_recurring_transfers.sql"),
+];
+
 pub struct SqliteStore {
-    pool: SqlitePool,
+    conn: Connection,
 }
 
 impl SqliteStore {
     /// Open (creating if needed) a database and apply pending migrations.
     ///
     /// `target` is a file path, or a `sqlite:` URL such as `sqlite::memory:`.
-    pub async fn connect(target: &str) -> Result<Self, StoreError> {
-        let options = if target.starts_with("sqlite:") {
-            SqliteConnectOptions::from_str(target)?
-        } else {
-            SqliteConnectOptions::new().filename(target)
-        }
-        .create_if_missing(true)
-        .foreign_keys(true);
+    pub fn connect(target: &str) -> Result<Self, StoreError> {
+        let conn = Connection::open(path_of(target))?;
+        conn.pragma_update(None, "foreign_keys", true)?;
+        migrate(&conn)?;
+        Ok(SqliteStore { conn })
+    }
 
-        // One connection is plenty for a CLI, and it keeps `sqlite::memory:` on a
-        // single database. Never expire it, or an in-memory database would vanish.
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .idle_timeout(None)
-            .max_lifetime(None)
-            .connect_with(options)
-            .await?;
-        sqlx::migrate!("./migrations/sqlite").run(&pool).await?;
-        Ok(SqliteStore { pool })
+    /// Run `f` inside one DB transaction; it is rolled back if `f` fails.
+    fn atomically<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        // `unchecked` only means rusqlite cannot prove at compile time that no
+        // other transaction is open; the store never nests them.
+        let db = self.conn.unchecked_transaction()?;
+        let value = f(&db)?;
+        db.commit()?;
+        Ok(value)
     }
 }
 
+/// Turn a `sqlite:` URL (kept for configs written for the old sqlx backend)
+/// into what `Connection::open` expects. Plain paths pass through unchanged.
+fn path_of(target: &str) -> &str {
+    let Some(rest) = target.strip_prefix("sqlite:") else {
+        return target;
+    };
+    let rest = rest.strip_prefix("//").unwrap_or(rest);
+    rest.split('?').next().unwrap_or(rest)
+}
+
+/// Bring the schema up to date.
+fn migrate(conn: &Connection) -> Result<(), StoreError> {
+    let mut version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if version == 0 {
+        version = adopt_sqlx_history(conn)?;
+    }
+    let latest = MIGRATIONS.len() as i64;
+    if version > latest {
+        return Err(StoreError::Migrate(format!(
+            "database schema version {version} is newer than this program supports ({latest})"
+        )));
+    }
+    for (index, sql) in MIGRATIONS.iter().enumerate().skip(version as usize) {
+        let db = conn.unchecked_transaction()?;
+        db.execute_batch(sql)?;
+        db.pragma_update(None, "user_version", index as i64 + 1)?;
+        db.commit()?;
+    }
+    Ok(())
+}
+
+/// Databases created by the former sqlx backend record applied migrations in
+/// `_sqlx_migrations` instead of `user_version`. Move that record over once.
+fn adopt_sqlx_history(conn: &Connection) -> Result<i64, StoreError> {
+    let has_history: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_history {
+        return Ok(0);
+    }
+    let db = conn.unchecked_transaction()?;
+    let version: i64 = db.query_row(
+        "SELECT COALESCE(MAX(version), 0) FROM _sqlx_migrations WHERE success",
+        [],
+        |r| r.get(0),
+    )?;
+    db.pragma_update(None, "user_version", version)?;
+    db.execute_batch("DROP TABLE _sqlx_migrations")?;
+    db.commit()?;
+    Ok(version)
+}
+
 impl Store for SqliteStore {
-    async fn insert_transaction(&self, tx: &NewTransaction) -> Result<Option<i64>, StoreError> {
-        let mut db = self.pool.begin().await?;
-        let id = transactions::insert_one(&mut db, tx).await?;
-        db.commit().await?;
-        Ok(id)
+    fn insert_transaction(&self, tx: &NewTransaction) -> Result<Option<i64>, StoreError> {
+        self.atomically(|db| transactions::insert_one(db, tx))
     }
 
-    async fn insert_transactions(
-        &self,
-        txs: &[NewTransaction],
-    ) -> Result<InsertSummary, StoreError> {
-        let mut db = self.pool.begin().await?;
-        let mut summary = InsertSummary::default();
-        for tx in txs {
-            match transactions::insert_one(&mut db, tx).await? {
-                Some(_) => summary.inserted += 1,
-                None => summary.skipped += 1,
+    fn insert_transactions(&self, txs: &[NewTransaction]) -> Result<InsertSummary, StoreError> {
+        self.atomically(|db| {
+            let mut summary = InsertSummary::default();
+            for tx in txs {
+                match transactions::insert_one(db, tx)? {
+                    Some(_) => summary.inserted += 1,
+                    None => summary.skipped += 1,
+                }
             }
-        }
-        db.commit().await?;
-        Ok(summary)
+            Ok(summary)
+        })
     }
 
-    async fn list_transactions(&self, filter: &Filter) -> Result<Vec<Transaction>, StoreError> {
-        let mut db = self.pool.acquire().await?;
-        transactions::list(&mut db, filter).await
+    fn list_transactions(&self, filter: &Filter) -> Result<Vec<Transaction>, StoreError> {
+        transactions::list(&self.conn, filter)
     }
 
-    async fn modify_transaction(
+    fn modify_transaction(
         &self,
         id: i64,
         patch: &TransactionPatch,
     ) -> Result<Transaction, StoreError> {
-        let mut db = self.pool.begin().await?;
-        let updated = transactions::modify(&mut db, id, patch).await?;
-        db.commit().await?;
-        Ok(updated)
+        self.atomically(|db| transactions::modify(db, id, patch))
     }
 
-    async fn delete_transaction(&self, id: i64) -> Result<Vec<i64>, StoreError> {
-        let mut db = self.pool.begin().await?;
-        let deleted = transactions::delete(&mut db, id).await?;
-        db.commit().await?;
-        Ok(deleted)
+    fn delete_transaction(&self, id: i64) -> Result<Vec<i64>, StoreError> {
+        self.atomically(|db| transactions::delete(db, id))
     }
 
-    async fn list_labels(&self) -> Result<Vec<LabelCount>, StoreError> {
-        let mut db = self.pool.acquire().await?;
-        labels::list_with_counts(&mut db).await
+    fn list_labels(&self) -> Result<Vec<LabelCount>, StoreError> {
+        labels::list_with_counts(&self.conn)
     }
 
-    async fn add_transfer(&self, transfer: &NewTransfer) -> Result<(i64, i64), StoreError> {
-        let mut db = self.pool.begin().await?;
-        let ids = transfers::add(&mut db, transfer).await?;
-        db.commit().await?;
-        Ok(ids)
+    fn add_transfer(&self, transfer: &NewTransfer) -> Result<(i64, i64), StoreError> {
+        self.atomically(|db| transfers::add(db, transfer))
     }
 
-    async fn link_transfers(&self, a: i64, b: i64) -> Result<(), StoreError> {
-        let mut db = self.pool.begin().await?;
-        transfers::link(&mut db, a, b).await?;
-        db.commit().await?;
-        Ok(())
+    fn link_transfers(&self, a: i64, b: i64) -> Result<(), StoreError> {
+        self.atomically(|db| transfers::link(db, a, b))
     }
 
-    async fn unlink_transfer(&self, id: i64) -> Result<(), StoreError> {
-        let mut db = self.pool.begin().await?;
-        transfers::unlink(&mut db, id).await?;
-        db.commit().await?;
-        Ok(())
+    fn unlink_transfer(&self, id: i64) -> Result<(), StoreError> {
+        self.atomically(|db| transfers::unlink(db, id))
     }
 
-    async fn set_account(&self, account: &Account) -> Result<(), StoreError> {
-        let mut db = self.pool.acquire().await?;
-        accounts::set(&mut db, account).await
+    fn set_account(&self, account: &Account) -> Result<(), StoreError> {
+        accounts::set(&self.conn, account)
     }
 
-    async fn list_accounts(&self) -> Result<Vec<Account>, StoreError> {
-        let mut db = self.pool.acquire().await?;
-        accounts::list(&mut db).await
+    fn list_accounts(&self) -> Result<Vec<Account>, StoreError> {
+        accounts::list(&self.conn)
     }
 
-    async fn balances(&self, asof: NaiveDate) -> Result<Vec<Balance>, StoreError> {
-        let mut db = self.pool.acquire().await?;
-        accounts::balances(&mut db, asof).await
+    fn balances(&self, asof: NaiveDate) -> Result<Vec<Balance>, StoreError> {
+        accounts::balances(&self.conn, asof)
     }
 
-    async fn add_recurring(&self, rec: &NewRecurring) -> Result<i64, StoreError> {
-        let mut db = self.pool.begin().await?;
-        let id = recurring::insert(&mut db, rec).await?;
-        db.commit().await?;
-        Ok(id)
+    fn add_recurring(&self, rec: &NewRecurring) -> Result<i64, StoreError> {
+        self.atomically(|db| recurring::insert(db, rec))
     }
 
-    async fn list_recurring(&self) -> Result<Vec<Recurring>, StoreError> {
-        let mut db = self.pool.acquire().await?;
-        recurring::list(&mut db).await
+    fn list_recurring(&self) -> Result<Vec<Recurring>, StoreError> {
+        recurring::list(&self.conn)
     }
 
-    async fn delete_recurring(&self, id: i64) -> Result<(), StoreError> {
-        let mut db = self.pool.acquire().await?;
-        recurring::delete(&mut db, id).await
+    fn delete_recurring(&self, id: i64) -> Result<(), StoreError> {
+        recurring::delete(&self.conn, id)
     }
 
-    async fn sync_recurring(&self, today: NaiveDate) -> Result<usize, StoreError> {
-        let mut db = self.pool.begin().await?;
-        let created = recurring::sync(&mut db, today).await?;
-        db.commit().await?;
-        Ok(created)
+    fn sync_recurring(&self, today: NaiveDate) -> Result<usize, StoreError> {
+        self.atomically(|db| recurring::sync(db, today))
     }
 }
 
 /// Test helper: a fresh in-memory store.
 #[cfg(test)]
-pub(crate) async fn memory_store() -> SqliteStore {
-    SqliteStore::connect("sqlite::memory:").await.unwrap()
+pub(crate) fn memory_store() -> SqliteStore {
+    SqliteStore::connect("sqlite::memory:").unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sqlite_urls_become_paths() {
+        assert_eq!(path_of("sqlite::memory:"), ":memory:");
+        assert_eq!(path_of("sqlite://data/x.db?mode=rwc"), "data/x.db");
+        assert_eq!(path_of("sqlite:x.db"), "x.db");
+        assert_eq!(path_of("/home/me/x.db"), "/home/me/x.db");
+    }
+
+    #[test]
+    fn fresh_database_gets_every_migration_once() {
+        let store = memory_store();
+        let version: i64 = store
+            .conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, MIGRATIONS.len() as i64);
+        migrate(&store.conn).unwrap();
+    }
+
+    #[test]
+    fn database_from_sqlx_backend_is_adopted() {
+        // What sqlx left behind after applying the first two migrations.
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(MIGRATIONS[0]).unwrap();
+        conn.execute_batch(MIGRATIONS[1]).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE _sqlx_migrations (version BIGINT PRIMARY KEY, success BOOLEAN NOT NULL);
+             INSERT INTO _sqlx_migrations VALUES (1, TRUE), (2, TRUE);",
+        )
+        .unwrap();
+
+        migrate(&conn).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 3);
+        // Migration 3 ran: its column exists.
+        conn.execute("UPDATE recurring SET transfer_to = NULL", [])
+            .unwrap();
+    }
 }

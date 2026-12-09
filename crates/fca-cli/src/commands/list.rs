@@ -9,11 +9,9 @@ use fca_store::Store;
 use super::{Context, Output};
 use crate::tokens::{parse_date, parse_month, Tokens};
 
-pub async fn run(ctx: &Context<'_>, args: &[String]) -> Result<Output> {
+pub fn run(ctx: &Context<'_>, args: &[String]) -> Result<Output> {
     let filter = parse_filter(ctx, args)?;
-    Ok(Output::Transactions(
-        ctx.store.list_transactions(&filter).await?,
-    ))
+    Ok(Output::Transactions(ctx.store.list_transactions(&filter)?))
 }
 
 fn parse_filter(ctx: &Context<'_>, args: &[String]) -> Result<Filter> {

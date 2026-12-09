@@ -59,7 +59,7 @@ pub fn parse_entry(ctx: &Context<'_>, tokens: &mut Tokens, direction: Direction)
     })
 }
 
-pub async fn run(ctx: &Context<'_>, direction: Direction, args: &[String]) -> Result<Output> {
+pub fn run(ctx: &Context<'_>, direction: Direction, args: &[String]) -> Result<Output> {
     let mut tokens = Tokens::parse(args);
     let entry = parse_entry(ctx, &mut tokens, direction)?;
     let date = match tokens.take("date") {
@@ -82,8 +82,7 @@ pub async fn run(ctx: &Context<'_>, direction: Direction, args: &[String]) -> Re
     };
     let id = ctx
         .store
-        .insert_transaction(&new)
-        .await?
+        .insert_transaction(&new)?
         .context("transaction was not inserted")?;
     Ok(Output::Created {
         id,

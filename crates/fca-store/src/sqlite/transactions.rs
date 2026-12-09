@@ -5,7 +5,8 @@
 
 use chrono::NaiveDate;
 use fca_core::{Filter, Kind, Money, NewTransaction, Origin, Transaction, TransactionPatch};
-use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
+use rusqlite::types::Value;
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 
 use super::labels;
 use crate::StoreError;
@@ -17,7 +18,6 @@ const SELECT: &str = "SELECT t.id, t.date, t.amount, t.currency, t.description, 
      JOIN labels l ON l.id = tl.label_id WHERE tl.transaction_id = t.id) AS labels \
     FROM transactions t";
 
-#[derive(sqlx::FromRow)]
 struct Row {
     id: i64,
     date: NaiveDate,
@@ -34,6 +34,22 @@ struct Row {
 }
 
 impl Row {
+    fn read(r: &rusqlite::Row) -> rusqlite::Result<Row> {
+        Ok(Row {
+            id: r.get("id")?,
+            date: r.get("date")?,
+            amount: r.get("amount")?,
+            currency: r.get("currency")?,
+            description: r.get("description")?,
+            account: r.get("account")?,
+            payee: r.get("payee")?,
+            origin: r.get("origin")?,
+            recurring_id: r.get("recurring_id")?,
+            transfer_id: r.get("transfer_id")?,
+            labels: r.get("labels")?,
+        })
+    }
+
     fn into_transaction(self) -> Result<Transaction, StoreError> {
         let origin: Origin = self
             .origin
@@ -57,85 +73,93 @@ impl Row {
 }
 
 /// Insert one row plus its labels. `None` if a uniqueness rule made it a duplicate.
-pub(super) async fn insert_one(
-    db: &mut SqliteConnection,
-    tx: &NewTransaction,
-) -> Result<Option<i64>, StoreError> {
-    let result = sqlx::query(
+pub(super) fn insert_one(db: &Connection, tx: &NewTransaction) -> Result<Option<i64>, StoreError> {
+    let inserted = db.execute(
         "INSERT INTO transactions \
          (date, amount, currency, description, account, payee, origin, recurring_id, import_hash) \
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
-    )
-    .bind(tx.date)
-    .bind(tx.amount.minor())
-    .bind(&tx.currency)
-    .bind(&tx.description)
-    .bind(&tx.account)
-    .bind(&tx.payee)
-    .bind(tx.origin.as_str())
-    .bind(tx.recurring_id)
-    .bind(&tx.import_hash)
-    .execute(&mut *db)
-    .await?;
-    if result.rows_affected() == 0 {
+        params![
+            tx.date,
+            tx.amount.minor(),
+            tx.currency,
+            tx.description,
+            tx.account,
+            tx.payee,
+            tx.origin.as_str(),
+            tx.recurring_id,
+            tx.import_hash,
+        ],
+    )?;
+    if inserted == 0 {
         return Ok(None);
     }
-    let id = result.last_insert_rowid();
-    labels::attach(db, id, &tx.labels).await?;
+    let id = db.last_insert_rowid();
+    labels::attach(db, id, &tx.labels)?;
     Ok(Some(id))
 }
 
-pub(super) async fn list(
-    db: &mut SqliteConnection,
-    filter: &Filter,
-) -> Result<Vec<Transaction>, StoreError> {
-    let mut q: QueryBuilder<Sqlite> = QueryBuilder::new(SELECT);
-    q.push(" WHERE 1 = 1");
+pub(super) fn list(db: &Connection, filter: &Filter) -> Result<Vec<Transaction>, StoreError> {
+    let mut sql = format!("{SELECT} WHERE 1 = 1");
+    let mut args: Vec<Value> = Vec::new();
+    let mut bind = |sql: &mut String, clause: &str, value: Value| {
+        sql.push_str(clause);
+        args.push(value);
+    };
     for label in &filter.labels {
-        q.push(
+        bind(
+            &mut sql,
             " AND EXISTS (SELECT 1 FROM transaction_labels tl JOIN labels l ON l.id = tl.label_id \
-             WHERE tl.transaction_id = t.id AND l.name = ",
-        )
-        .push_bind(label.clone())
-        .push(")");
+             WHERE tl.transaction_id = t.id AND l.name = ?)",
+            label.clone().into(),
+        );
     }
     if let Some(account) = &filter.account {
-        q.push(" AND t.account = ")
-            .push_bind(account.clone())
-            .push(" COLLATE NOCASE");
+        bind(
+            &mut sql,
+            " AND t.account = ? COLLATE NOCASE",
+            account.clone().into(),
+        );
     }
     if let Some(payee) = &filter.payee {
-        q.push(" AND t.payee = ")
-            .push_bind(payee.clone())
-            .push(" COLLATE NOCASE");
+        bind(
+            &mut sql,
+            " AND t.payee = ? COLLATE NOCASE",
+            payee.clone().into(),
+        );
     }
     if let Some(from) = filter.from {
-        q.push(" AND t.date >= ").push_bind(from);
+        bind(&mut sql, " AND t.date >= ?", from.to_string().into());
     }
     if let Some(to) = filter.to {
-        q.push(" AND t.date <= ").push_bind(to);
+        bind(&mut sql, " AND t.date <= ?", to.to_string().into());
     }
     if let Some(origin) = filter.origin {
-        q.push(" AND t.origin = ").push_bind(origin.as_str());
+        bind(
+            &mut sql,
+            " AND t.origin = ?",
+            origin.as_str().to_string().into(),
+        );
     }
     // Income and expense never include transfers between your own accounts.
-    match filter.kind {
-        Some(Kind::Income) => q.push(" AND t.amount > 0 AND t.transfer_id IS NULL"),
-        Some(Kind::Expense) => q.push(" AND t.amount < 0 AND t.transfer_id IS NULL"),
-        Some(Kind::Transfer) => q.push(" AND t.transfer_id IS NOT NULL"),
-        None => &mut q,
-    };
-    q.push(" ORDER BY t.date, t.id");
+    sql.push_str(match filter.kind {
+        Some(Kind::Income) => " AND t.amount > 0 AND t.transfer_id IS NULL",
+        Some(Kind::Expense) => " AND t.amount < 0 AND t.transfer_id IS NULL",
+        Some(Kind::Transfer) => " AND t.transfer_id IS NOT NULL",
+        None => "",
+    });
+    sql.push_str(" ORDER BY t.date, t.id");
 
-    let rows: Vec<Row> = q.build_query_as().fetch_all(&mut *db).await?;
+    let mut stmt = db.prepare(&sql)?;
+    let rows = stmt
+        .query_map(params_from_iter(args), Row::read)?
+        .collect::<Result<Vec<_>, _>>()?;
     rows.into_iter().map(Row::into_transaction).collect()
 }
 
-pub(super) async fn get(db: &mut SqliteConnection, id: i64) -> Result<Transaction, StoreError> {
-    let row: Option<Row> = sqlx::query_as(&format!("{SELECT} WHERE t.id = ?"))
-        .bind(id)
-        .fetch_optional(&mut *db)
-        .await?;
+pub(super) fn get(db: &Connection, id: i64) -> Result<Transaction, StoreError> {
+    let row = db
+        .query_row(&format!("{SELECT} WHERE t.id = ?"), [id], Row::read)
+        .optional()?;
     row.ok_or(StoreError::NotFound {
         what: "transaction",
         id,
@@ -145,21 +169,18 @@ pub(super) async fn get(db: &mut SqliteConnection, id: i64) -> Result<Transactio
 
 /// A transfer's sides must stay in different accounts and keep summing to zero.
 /// `t` already has the patch applied; the other side follows an amount change.
-async fn keep_transfer_consistent(
-    db: &mut SqliteConnection,
+fn keep_transfer_consistent(
+    db: &Connection,
     t: &Transaction,
     transfer_id: i64,
     patch: &TransactionPatch,
 ) -> Result<(), StoreError> {
     if patch.account.is_some() {
-        let clash: i64 = sqlx::query_scalar(
+        let clash: i64 = db.query_row(
             "SELECT COUNT(*) FROM transactions WHERE transfer_id = ? AND id != ? AND account = ? COLLATE NOCASE",
-        )
-        .bind(transfer_id)
-        .bind(t.id)
-        .bind(&t.account)
-        .fetch_one(&mut *db)
-        .await?;
+            params![transfer_id, t.id, t.account],
+            |r| r.get(0),
+        )?;
         if clash > 0 {
             return Err(StoreError::Invalid(format!(
                 "the other side of this transfer is already in account `{}`",
@@ -168,23 +189,21 @@ async fn keep_transfer_consistent(
         }
     }
     if patch.amount.is_some() {
-        sqlx::query("UPDATE transactions SET amount = ? WHERE transfer_id = ? AND id != ?")
-            .bind((-t.amount).minor())
-            .bind(transfer_id)
-            .bind(t.id)
-            .execute(&mut *db)
-            .await?;
+        db.execute(
+            "UPDATE transactions SET amount = ? WHERE transfer_id = ? AND id != ?",
+            params![(-t.amount).minor(), transfer_id, t.id],
+        )?;
     }
     Ok(())
 }
 
 /// Read the row, apply the patch in memory, write it back, and fix up labels.
-pub(super) async fn modify(
-    db: &mut SqliteConnection,
+pub(super) fn modify(
+    db: &Connection,
     id: i64,
     patch: &TransactionPatch,
 ) -> Result<Transaction, StoreError> {
-    let mut t = get(db, id).await?;
+    let mut t = get(db, id)?;
     if let Some(description) = &patch.description {
         t.description = description.clone();
     }
@@ -201,42 +220,33 @@ pub(super) async fn modify(
         t.payee = payee.clone();
     }
     if let Some(transfer_id) = t.transfer_id {
-        keep_transfer_consistent(db, &t, transfer_id, patch).await?;
+        keep_transfer_consistent(db, &t, transfer_id, patch)?;
     }
-    sqlx::query(
+    db.execute(
         "UPDATE transactions SET date = ?, amount = ?, description = ?, account = ?, payee = ? WHERE id = ?",
-    )
-    .bind(t.date)
-    .bind(t.amount.minor())
-    .bind(&t.description)
-    .bind(&t.account)
-    .bind(&t.payee)
-    .bind(id)
-    .execute(&mut *db)
-    .await?;
-    labels::detach(db, id, &patch.remove_labels).await?;
-    labels::attach(db, id, &patch.add_labels).await?;
-    get(db, id).await
+        params![t.date, t.amount.minor(), t.description, t.account, t.payee, id],
+    )?;
+    labels::detach(db, id, &patch.remove_labels)?;
+    labels::attach(db, id, &patch.add_labels)?;
+    get(db, id)
 }
 
 /// Delete the transaction, plus the other side if it is part of a transfer.
 /// Returns the ids that were removed.
-pub(super) async fn delete(db: &mut SqliteConnection, id: i64) -> Result<Vec<i64>, StoreError> {
-    let transfer_id = get(db, id).await?.transfer_id;
-    let ids: Vec<i64> = match transfer_id {
+pub(super) fn delete(db: &Connection, id: i64) -> Result<Vec<i64>, StoreError> {
+    let ids: Vec<i64> = match get(db, id)?.transfer_id {
         Some(transfer_id) => {
-            sqlx::query_scalar("SELECT id FROM transactions WHERE transfer_id = ? ORDER BY id")
-                .bind(transfer_id)
-                .fetch_all(&mut *db)
-                .await?
+            let mut stmt =
+                db.prepare("SELECT id FROM transactions WHERE transfer_id = ? ORDER BY id")?;
+            let ids = stmt
+                .query_map([transfer_id], |r| r.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            ids
         }
         None => vec![id],
     };
     for id in &ids {
-        sqlx::query("DELETE FROM transactions WHERE id = ?")
-            .bind(id)
-            .execute(&mut *db)
-            .await?;
+        db.execute("DELETE FROM transactions WHERE id = ?", [id])?;
     }
     Ok(ids)
 }
@@ -267,63 +277,58 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn insert_and_list_round_trip() {
-        let store = memory_store().await;
+    #[test]
+    fn insert_and_list_round_trip() {
+        let store = memory_store();
         let id = store
             .insert_transaction(&tx(d(2026, 10, 1), -1250, "Groceries", &["food", "weekly"]))
-            .await
             .unwrap();
         assert_eq!(id, Some(1));
-        let all = store.list_transactions(&Filter::default()).await.unwrap();
+        let all = store.list_transactions(&Filter::default()).unwrap();
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].amount.minor(), -1250);
         assert_eq!(all[0].labels, ["food", "weekly"]);
         assert_eq!(all[0].payee.as_deref(), Some("Rewe"));
     }
 
-    #[tokio::test]
-    async fn filters_combine() {
-        let store = memory_store().await;
+    #[test]
+    fn filters_combine() {
+        let store = memory_store();
         store
             .insert_transaction(&tx(d(2026, 10, 1), -1250, "Groceries", &["food"]))
-            .await
             .unwrap();
         store
             .insert_transaction(&tx(d(2026, 10, 15), 250000, "Salary", &["work"]))
-            .await
             .unwrap();
         store
             .insert_transaction(&tx(d(2026, 11, 2), -999, "Book", &["food", "fun"]))
-            .await
             .unwrap();
 
         let count = |f: Filter| {
             let store = &store;
-            async move { store.list_transactions(&f).await.unwrap().len() }
+            {
+                store.list_transactions(&f).unwrap().len()
+            }
         };
         assert_eq!(
             count(Filter {
                 labels: vec!["FOOD".into()],
                 ..Filter::default()
-            })
-            .await,
+            }),
             2
         );
         assert_eq!(
             count(Filter {
                 labels: vec!["food".into(), "fun".into()],
                 ..Filter::default()
-            })
-            .await,
+            }),
             1
         );
         assert_eq!(
             count(Filter {
                 kind: Some(Kind::Income),
                 ..Filter::default()
-            })
-            .await,
+            }),
             1
         );
         assert_eq!(
@@ -331,39 +336,33 @@ mod tests {
                 from: Some(d(2026, 10, 2)),
                 to: Some(d(2026, 10, 31)),
                 ..Filter::default()
-            })
-            .await,
+            }),
             1
         );
         assert_eq!(
             count(Filter {
                 account: Some("CASH".into()),
                 ..Filter::default()
-            })
-            .await,
+            }),
             3
         );
         assert_eq!(
             count(Filter {
                 origin: Some(Origin::Import),
                 ..Filter::default()
-            })
-            .await,
+            }),
             0
         );
     }
 
-    #[tokio::test]
-    async fn duplicate_import_hash_is_skipped() {
-        let store = memory_store().await;
+    #[test]
+    fn duplicate_import_hash_is_skipped() {
+        let store = memory_store();
         let mut a = tx(d(2026, 10, 1), -100, "A", &[]);
         a.import_hash = Some("h1".into());
         let mut b = tx(d(2026, 10, 2), -200, "B", &[]);
         b.import_hash = Some("h2".into());
-        let first = store
-            .insert_transactions(&[a.clone(), b.clone()])
-            .await
-            .unwrap();
+        let first = store.insert_transactions(&[a.clone(), b.clone()]).unwrap();
         assert_eq!(
             first,
             InsertSummary {
@@ -371,7 +370,7 @@ mod tests {
                 skipped: 0
             }
         );
-        let second = store.insert_transactions(&[a, b]).await.unwrap();
+        let second = store.insert_transactions(&[a, b]).unwrap();
         assert_eq!(
             second,
             InsertSummary {
@@ -381,12 +380,11 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn modify_changes_fields_and_labels() {
-        let store = memory_store().await;
+    #[test]
+    fn modify_changes_fields_and_labels() {
+        let store = memory_store();
         store
             .insert_transaction(&tx(d(2026, 10, 1), -1250, "Groceries", &["food", "old"]))
-            .await
             .unwrap();
         let patch = TransactionPatch {
             description: Some("Weekly shop".into()),
@@ -396,7 +394,7 @@ mod tests {
             remove_labels: vec!["OLD".into()],
             ..TransactionPatch::default()
         };
-        let updated = store.modify_transaction(1, &patch).await.unwrap();
+        let updated = store.modify_transaction(1, &patch).unwrap();
         assert_eq!(updated.description, "Weekly shop");
         assert_eq!(updated.amount.minor(), -1300);
         assert_eq!(updated.payee, None);
@@ -404,47 +402,41 @@ mod tests {
         assert_eq!(updated.date, d(2026, 10, 1));
     }
 
-    #[tokio::test]
-    async fn delete_and_not_found() {
-        let store = memory_store().await;
+    #[test]
+    fn delete_and_not_found() {
+        let store = memory_store();
         store
             .insert_transaction(&tx(d(2026, 10, 1), -100, "X", &["a"]))
-            .await
             .unwrap();
-        store.delete_transaction(1).await.unwrap();
+        store.delete_transaction(1).unwrap();
         assert!(store
             .list_transactions(&Filter::default())
-            .await
             .unwrap()
             .is_empty());
         assert!(
-            store.list_labels().await.unwrap().is_empty(),
+            store.list_labels().unwrap().is_empty(),
             "label links cascade"
         );
         assert!(matches!(
-            store.delete_transaction(1).await,
+            store.delete_transaction(1),
             Err(StoreError::NotFound { .. })
         ));
         assert!(matches!(
-            store
-                .modify_transaction(9, &TransactionPatch::default())
-                .await,
+            store.modify_transaction(9, &TransactionPatch::default()),
             Err(StoreError::NotFound { id: 9, .. })
         ));
     }
 
-    #[tokio::test]
-    async fn label_counts() {
-        let store = memory_store().await;
+    #[test]
+    fn label_counts() {
+        let store = memory_store();
         store
             .insert_transaction(&tx(d(2026, 10, 1), -100, "X", &["food", "fun"]))
-            .await
             .unwrap();
         store
             .insert_transaction(&tx(d(2026, 10, 2), -100, "Y", &["food"]))
-            .await
             .unwrap();
-        let labels = store.list_labels().await.unwrap();
+        let labels = store.list_labels().unwrap();
         let pairs: Vec<_> = labels.iter().map(|l| (l.name.as_str(), l.count)).collect();
         assert_eq!(pairs, [("food", 2), ("fun", 1)]);
     }

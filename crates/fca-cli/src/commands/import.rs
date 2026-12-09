@@ -10,12 +10,7 @@ use fca_store::Store;
 
 use super::{Context, Output};
 
-pub async fn run(
-    ctx: &Context<'_>,
-    file: &Path,
-    profile_name: &str,
-    dry_run: bool,
-) -> Result<Output> {
+pub fn run(ctx: &Context<'_>, file: &Path, profile_name: &str, dry_run: bool) -> Result<Output> {
     let profiles = &ctx.config.import.profiles;
     let profile = profiles.get(profile_name).ok_or_else(|| {
         let mut names: Vec<&str> = profiles.keys().map(String::as_str).collect();
@@ -33,7 +28,7 @@ pub async fn run(
     if dry_run {
         return Ok(Output::ImportPreview(transactions));
     }
-    let summary = ctx.store.insert_transactions(&transactions).await?;
+    let summary = ctx.store.insert_transactions(&transactions)?;
     Ok(Output::Imported {
         inserted: summary.inserted,
         skipped: summary.skipped,

@@ -2,7 +2,7 @@
 //!
 //! Must NOT decide which labels a transaction should have; callers pass names in.
 
-use sqlx::SqliteConnection;
+use rusqlite::{params, Connection};
 
 use crate::{LabelCount, StoreError};
 
@@ -16,85 +16,74 @@ pub(super) fn split_concat(concat: Option<String>) -> Vec<String> {
 }
 
 /// Create the label if it does not exist yet.
-async fn ensure(db: &mut SqliteConnection, name: &str) -> Result<(), StoreError> {
-    sqlx::query("INSERT OR IGNORE INTO labels (name) VALUES (?)")
-        .bind(name)
-        .execute(&mut *db)
-        .await?;
+fn ensure(db: &Connection, name: &str) -> Result<(), StoreError> {
+    db.execute("INSERT OR IGNORE INTO labels (name) VALUES (?)", [name])?;
     Ok(())
 }
 
 /// Give recurring entry `recurring_id` all of `names`, creating labels as needed.
-pub(super) async fn attach_to_recurring(
-    db: &mut SqliteConnection,
+pub(super) fn attach_to_recurring(
+    db: &Connection,
     recurring_id: i64,
     names: &[String],
 ) -> Result<(), StoreError> {
     for name in names {
-        ensure(db, name).await?;
-        sqlx::query(
+        ensure(db, name)?;
+        db.execute(
             "INSERT OR IGNORE INTO recurring_labels (recurring_id, label_id) \
              SELECT ?, id FROM labels WHERE name = ?",
-        )
-        .bind(recurring_id)
-        .bind(name)
-        .execute(&mut *db)
-        .await?;
+            params![recurring_id, name],
+        )?;
     }
     Ok(())
 }
 
 /// Give transaction `transaction_id` all of `names`, creating labels as needed.
-pub(super) async fn attach(
-    db: &mut SqliteConnection,
+pub(super) fn attach(
+    db: &Connection,
     transaction_id: i64,
     names: &[String],
 ) -> Result<(), StoreError> {
     for name in names {
-        ensure(db, name).await?;
-        sqlx::query(
+        ensure(db, name)?;
+        db.execute(
             "INSERT OR IGNORE INTO transaction_labels (transaction_id, label_id) \
              SELECT ?, id FROM labels WHERE name = ?",
-        )
-        .bind(transaction_id)
-        .bind(name)
-        .execute(&mut *db)
-        .await?;
+            params![transaction_id, name],
+        )?;
     }
     Ok(())
 }
 
 /// Remove `names` from a transaction. Unknown or unattached names are ignored.
-pub(super) async fn detach(
-    db: &mut SqliteConnection,
+pub(super) fn detach(
+    db: &Connection,
     transaction_id: i64,
     names: &[String],
 ) -> Result<(), StoreError> {
     for name in names {
-        sqlx::query(
+        db.execute(
             "DELETE FROM transaction_labels WHERE transaction_id = ? \
              AND label_id = (SELECT id FROM labels WHERE name = ?)",
-        )
-        .bind(transaction_id)
-        .bind(name)
-        .execute(&mut *db)
-        .await?;
+            params![transaction_id, name],
+        )?;
     }
     Ok(())
 }
 
-pub(super) async fn list_with_counts(
-    db: &mut SqliteConnection,
-) -> Result<Vec<LabelCount>, StoreError> {
-    let rows: Vec<(String, i64)> = sqlx::query_as(
+pub(super) fn list_with_counts(db: &Connection) -> Result<Vec<LabelCount>, StoreError> {
+    let mut stmt = db.prepare(
         "SELECT l.name, COUNT(*) FROM labels l \
          JOIN transaction_labels tl ON tl.label_id = l.id \
          GROUP BY l.id ORDER BY l.name",
-    )
-    .fetch_all(&mut *db)
-    .await?;
-    Ok(rows
-        .into_iter()
-        .map(|(name, count)| LabelCount { name, count })
-        .collect())
+    )?;
+    let counts = stmt
+        .query_map([], |r| {
+            Ok(LabelCount {
+                name: r.get(0)?,
+                count: r.get(1)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(counts)
 }

@@ -8,12 +8,12 @@ use fca_store::Store;
 
 use super::{Context, Output};
 
-pub async fn link(ctx: &Context<'_>, a: i64, b: i64) -> Result<Output> {
-    ctx.store.link_transfers(a, b).await?;
+pub fn link(ctx: &Context<'_>, a: i64, b: i64) -> Result<Output> {
+    ctx.store.link_transfers(a, b)?;
     Ok(Output::Linked { a, b })
 }
 
-pub async fn unlink(ctx: &Context<'_>, id: i64) -> Result<Output> {
-    ctx.store.unlink_transfer(id).await?;
+pub fn unlink(ctx: &Context<'_>, id: i64) -> Result<Output> {
+    ctx.store.unlink_transfer(id)?;
     Ok(Output::Unlinked(id))
 }

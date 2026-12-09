@@ -10,8 +10,6 @@ workspace = true
 [dependencies]
 fca-core.workspace = true
 chrono.workspace = true
-sqlx.workspace = true
+rusqlite.workspace = true
 thiserror.workspace = true
 
-[dev-dependencies]
-tokio.workspace = true

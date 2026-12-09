@@ -4,62 +4,57 @@
 
 use chrono::NaiveDate;
 use fca_core::{compute_balances, Account, Balance, Money};
-use sqlx::SqliteConnection;
+use rusqlite::{params, Connection};
 
 use crate::StoreError;
 
 /// Create or replace the settings of one account.
-pub(super) async fn set(db: &mut SqliteConnection, account: &Account) -> Result<(), StoreError> {
-    sqlx::query(
+pub(super) fn set(db: &Connection, account: &Account) -> Result<(), StoreError> {
+    db.execute(
         "INSERT INTO accounts (name, currency, opening_balance) VALUES (?, ?, ?) \
          ON CONFLICT (name) DO UPDATE SET \
          currency = excluded.currency, opening_balance = excluded.opening_balance",
-    )
-    .bind(&account.name)
-    .bind(&account.currency)
-    .bind(account.opening_balance.minor())
-    .execute(&mut *db)
-    .await?;
+        params![
+            account.name,
+            account.currency,
+            account.opening_balance.minor()
+        ],
+    )?;
     Ok(())
 }
 
-pub(super) async fn list(db: &mut SqliteConnection) -> Result<Vec<Account>, StoreError> {
-    let rows: Vec<(String, String, i64)> =
-        sqlx::query_as("SELECT name, currency, opening_balance FROM accounts ORDER BY name")
-            .fetch_all(&mut *db)
-            .await?;
-    Ok(rows
-        .into_iter()
-        .map(|(name, currency, opening)| Account {
-            name,
-            currency,
-            opening_balance: Money::from_minor(opening),
-        })
-        .collect())
+pub(super) fn list(db: &Connection) -> Result<Vec<Account>, StoreError> {
+    let mut stmt =
+        db.prepare("SELECT name, currency, opening_balance FROM accounts ORDER BY name")?;
+    let accounts = stmt
+        .query_map([], |r| {
+            Ok(Account {
+                name: r.get(0)?,
+                currency: r.get(1)?,
+                opening_balance: Money::from_minor(r.get(2)?),
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(accounts)
 }
 
 /// Balances of all accounts including transactions dated up to and including `asof`.
-pub(super) async fn balances(
-    db: &mut SqliteConnection,
-    asof: NaiveDate,
-) -> Result<Vec<Balance>, StoreError> {
+pub(super) fn balances(db: &Connection, asof: NaiveDate) -> Result<Vec<Balance>, StoreError> {
     // Names differ only by case in practice ("Cash" vs "cash"), so group case-insensitively.
-    let rows: Vec<(String, String, i64)> = sqlx::query_as(
+    let mut stmt = db.prepare(
         "SELECT MIN(account), currency, SUM(amount) FROM transactions \
          WHERE date <= ? GROUP BY lower(account), currency",
-    )
-    .bind(asof)
-    .fetch_all(&mut *db)
-    .await?;
-    let sums: Vec<Balance> = rows
-        .into_iter()
-        .map(|(account, currency, sum)| Balance {
-            account,
-            currency,
-            amount: Money::from_minor(sum),
-        })
-        .collect();
-    Ok(compute_balances(&list(db).await?, &sums))
+    )?;
+    let sums = stmt
+        .query_map([asof], |r| {
+            Ok(Balance {
+                account: r.get(0)?,
+                currency: r.get(1)?,
+                amount: Money::from_minor(r.get(2)?),
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(compute_balances(&list(db)?, &sums))
 }
 
 #[cfg(test)]
@@ -96,41 +91,35 @@ mod tests {
         }
     }
 
-    async fn amounts(store: &impl Store, asof: NaiveDate) -> Vec<(String, i64)> {
-        let balances = store.balances(asof).await.unwrap();
+    fn amounts(store: &impl Store, asof: NaiveDate) -> Vec<(String, i64)> {
+        let balances = store.balances(asof).unwrap();
         balances
             .into_iter()
             .map(|b| (b.account, b.amount.minor()))
             .collect()
     }
 
-    #[tokio::test]
-    async fn balance_is_opening_plus_transactions_up_to_the_date() {
-        let store = memory_store().await;
-        store.set_account(&acct("giro", 100_000)).await.unwrap();
-        store
-            .insert_transaction(&tx(1, "giro", -2_000))
-            .await
-            .unwrap();
-        store
-            .insert_transaction(&tx(10, "GIRO", 50_000))
-            .await
-            .unwrap();
-        store.insert_transaction(&tx(5, "cash", 700)).await.unwrap();
+    #[test]
+    fn balance_is_opening_plus_transactions_up_to_the_date() {
+        let store = memory_store();
+        store.set_account(&acct("giro", 100_000)).unwrap();
+        store.insert_transaction(&tx(1, "giro", -2_000)).unwrap();
+        store.insert_transaction(&tx(10, "GIRO", 50_000)).unwrap();
+        store.insert_transaction(&tx(5, "cash", 700)).unwrap();
 
         assert_eq!(
-            amounts(&store, d(31)).await,
+            amounts(&store, d(31)),
             [("cash".into(), 700), ("giro".into(), 148_000)]
         );
-        assert_eq!(amounts(&store, d(4)).await, [("giro".into(), 98_000)]);
+        assert_eq!(amounts(&store, d(4)), [("giro".into(), 98_000)]);
     }
 
-    #[tokio::test]
-    async fn set_account_replaces_the_previous_settings() {
-        let store = memory_store().await;
-        store.set_account(&acct("Giro", 100)).await.unwrap();
-        store.set_account(&acct("giro", 250)).await.unwrap();
-        let accounts = store.list_accounts().await.unwrap();
+    #[test]
+    fn set_account_replaces_the_previous_settings() {
+        let store = memory_store();
+        store.set_account(&acct("Giro", 100)).unwrap();
+        store.set_account(&acct("giro", 250)).unwrap();
+        let accounts = store.list_accounts().unwrap();
         assert_eq!(accounts.len(), 1);
         assert_eq!(accounts[0].opening_balance.minor(), 250);
     }

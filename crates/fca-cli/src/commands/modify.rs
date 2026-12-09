@@ -9,11 +9,9 @@ use fca_store::Store;
 use super::{Context, Output};
 use crate::tokens::{parse_date, Tokens};
 
-pub async fn run(ctx: &Context<'_>, id: i64, args: &[String]) -> Result<Output> {
+pub fn run(ctx: &Context<'_>, id: i64, args: &[String]) -> Result<Output> {
     let patch = parse_patch(ctx, args)?;
-    Ok(Output::Modified(
-        ctx.store.modify_transaction(id, &patch).await?,
-    ))
+    Ok(Output::Modified(ctx.store.modify_transaction(id, &patch)?))
 }
 
 fn parse_patch(ctx: &Context<'_>, args: &[String]) -> Result<TransactionPatch> {

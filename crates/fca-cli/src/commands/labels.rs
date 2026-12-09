@@ -6,6 +6,6 @@ use fca_store::Store;
 
 use super::{Context, Output};
 
-pub async fn run(ctx: &Context<'_>) -> Result<Output> {
-    Ok(Output::Labels(ctx.store.list_labels().await?))
+pub fn run(ctx: &Context<'_>) -> Result<Output> {
+    Ok(Output::Labels(ctx.store.list_labels()?))
 }

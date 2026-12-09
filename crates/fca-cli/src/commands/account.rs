@@ -11,7 +11,7 @@ use fca_store::Store;
 use super::{Context, Output};
 use crate::tokens::{parse_date, Tokens};
 
-pub async fn set(ctx: &Context<'_>, args: &[String]) -> Result<Output> {
+pub fn set(ctx: &Context<'_>, args: &[String]) -> Result<Output> {
     let mut tokens = Tokens::parse(args);
     if !tokens.add_labels.is_empty() || !tokens.remove_labels.is_empty() {
         bail!("accounts do not have labels");
@@ -48,8 +48,7 @@ pub async fn set(ctx: &Context<'_>, args: &[String]) -> Result<Output> {
 
     let existing = ctx
         .store
-        .list_accounts()
-        .await?
+        .list_accounts()?
         .into_iter()
         .find(|a| same_account(&a.name, &name));
     let currency = currency
@@ -66,8 +65,7 @@ pub async fn set(ctx: &Context<'_>, args: &[String]) -> Result<Output> {
             let asof = asof.unwrap_or(ctx.today);
             let current = ctx
                 .store
-                .balances(asof)
-                .await?
+                .balances(asof)?
                 .into_iter()
                 .find(|b| same_account(&b.account, &name) && b.currency == currency)
                 .map_or(Money::default(), |b| b.amount);
@@ -81,6 +79,6 @@ pub async fn set(ctx: &Context<'_>, args: &[String]) -> Result<Output> {
         currency,
         opening_balance,
     };
-    ctx.store.set_account(&account).await?;
+    ctx.store.set_account(&account)?;
     Ok(Output::AccountSet(account))
 }

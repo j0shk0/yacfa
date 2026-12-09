@@ -10,7 +10,7 @@ use fca_store::Store;
 use super::{Context, Output};
 use crate::tokens::{parse_date, Tokens};
 
-pub async fn run(ctx: &Context<'_>, args: &[String]) -> Result<Output> {
+pub fn run(ctx: &Context<'_>, args: &[String]) -> Result<Output> {
     let mut tokens = Tokens::parse(args);
     if !tokens.remove_labels.is_empty() {
         bail!("`-label` only makes sense with `modify`");
@@ -42,7 +42,7 @@ pub async fn run(ctx: &Context<'_>, args: &[String]) -> Result<Output> {
         description: Some(description).filter(|d| !d.is_empty()),
         labels: tokens.add_labels.clone(),
     };
-    let (out_id, in_id) = ctx.store.add_transfer(&transfer).await?;
+    let (out_id, in_id) = ctx.store.add_transfer(&transfer)?;
     Ok(Output::TransferCreated {
         out_id,
         in_id,

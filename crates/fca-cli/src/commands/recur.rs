@@ -14,17 +14,17 @@ use super::{Context, Output};
 use crate::cli::RecurCommand;
 use crate::tokens::{parse_date, Tokens};
 
-pub async fn run(ctx: &Context<'_>, command: RecurCommand) -> Result<Output> {
+pub fn run(ctx: &Context<'_>, command: RecurCommand) -> Result<Output> {
     match command {
-        RecurCommand::Expense(args) => add(ctx, Direction::Expense, &args.tokens).await,
-        RecurCommand::Income(args) => add(ctx, Direction::Income, &args.tokens).await,
-        RecurCommand::Transfer(args) => add_transfer(ctx, &args.tokens).await,
-        RecurCommand::List => Ok(Output::RecurringList(ctx.store.list_recurring().await?)),
+        RecurCommand::Expense(args) => add(ctx, Direction::Expense, &args.tokens),
+        RecurCommand::Income(args) => add(ctx, Direction::Income, &args.tokens),
+        RecurCommand::Transfer(args) => add_transfer(ctx, &args.tokens),
+        RecurCommand::List => Ok(Output::RecurringList(ctx.store.list_recurring()?)),
         RecurCommand::Delete { id } => {
-            ctx.store.delete_recurring(id).await?;
+            ctx.store.delete_recurring(id)?;
             Ok(Output::RecurringDeleted(id))
         }
-        RecurCommand::Sync => Ok(Output::Synced(ctx.store.sync_recurring(ctx.today).await?)),
+        RecurCommand::Sync => Ok(Output::Synced(ctx.store.sync_recurring(ctx.today)?)),
     }
 }
 
@@ -58,7 +58,7 @@ fn take_when(ctx: &Context<'_>, tokens: &mut Tokens) -> Result<When> {
     })
 }
 
-async fn add(ctx: &Context<'_>, direction: Direction, args: &[String]) -> Result<Output> {
+fn add(ctx: &Context<'_>, direction: Direction, args: &[String]) -> Result<Output> {
     let mut tokens = Tokens::parse(args);
     let entry = parse_entry(ctx, &mut tokens, direction)?;
     let when = take_when(ctx, &mut tokens)?;
@@ -76,11 +76,11 @@ async fn add(ctx: &Context<'_>, direction: Direction, args: &[String]) -> Result
         end_date: when.end_date,
         labels: entry.labels,
     };
-    save(ctx, new).await
+    save(ctx, new)
 }
 
 /// `fca recur transfer <amount> from:<account> to:<account> every:<schedule> [description] ...`
-async fn add_transfer(ctx: &Context<'_>, args: &[String]) -> Result<Output> {
+fn add_transfer(ctx: &Context<'_>, args: &[String]) -> Result<Output> {
     let mut tokens = Tokens::parse(args);
     if !tokens.remove_labels.is_empty() {
         bail!("`-label` only makes sense with `modify`");
@@ -117,13 +117,13 @@ async fn add_transfer(ctx: &Context<'_>, args: &[String]) -> Result<Output> {
         end_date: when.end_date,
         labels: tokens.add_labels.clone(),
     };
-    save(ctx, new).await
+    save(ctx, new)
 }
 
-async fn save(ctx: &Context<'_>, new: NewRecurring) -> Result<Output> {
-    let id = ctx.store.add_recurring(&new).await?;
+fn save(ctx: &Context<'_>, new: NewRecurring) -> Result<Output> {
+    let id = ctx.store.add_recurring(&new)?;
     // Generate anything already due (e.g. a start date in the past) right away.
-    let generated = ctx.store.sync_recurring(ctx.today).await?;
+    let generated = ctx.store.sync_recurring(ctx.today)?;
     Ok(Output::RecurringAdded {
         id,
         description: new.description,

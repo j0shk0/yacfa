@@ -7,7 +7,7 @@ use fca_store::Store;
 use super::{Context, Output};
 use crate::tokens::{parse_date, Tokens};
 
-pub async fn run(ctx: &Context<'_>, args: &[String]) -> Result<Output> {
+pub fn run(ctx: &Context<'_>, args: &[String]) -> Result<Output> {
     let mut tokens = Tokens::parse(args);
     if let Some(word) = tokens.words.first() {
         bail!("unexpected `{word}` (the only option is `asof:<date>`)");
@@ -19,6 +19,6 @@ pub async fn run(ctx: &Context<'_>, args: &[String]) -> Result<Output> {
     tokens.finish()?;
     Ok(Output::Balances {
         asof,
-        balances: ctx.store.balances(asof).await?,
+        balances: ctx.store.balances(asof)?,
     })
 }

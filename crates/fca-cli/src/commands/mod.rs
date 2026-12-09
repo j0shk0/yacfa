@@ -78,24 +78,24 @@ pub enum Output {
     Synced(usize),
 }
 
-pub async fn run(command: Command, ctx: &Context<'_>) -> Result<Output> {
+pub fn run(command: Command, ctx: &Context<'_>) -> Result<Output> {
     match command {
-        Command::Expense(args) => add::run(ctx, add::Direction::Expense, &args.tokens).await,
-        Command::Income(args) => add::run(ctx, add::Direction::Income, &args.tokens).await,
-        Command::List(args) => list::run(ctx, &args.tokens).await,
-        Command::Modify { id, args } => modify::run(ctx, id, &args.tokens).await,
-        Command::Delete { id } => delete::run(ctx, id).await,
-        Command::Labels => labels::run(ctx).await,
-        Command::Transfer(args) => transfer::run(ctx, &args.tokens).await,
-        Command::Link { a, b } => link::link(ctx, a, b).await,
-        Command::Unlink { id } => link::unlink(ctx, id).await,
-        Command::Balance(args) => balance::run(ctx, &args.tokens).await,
-        Command::Account(AccountCommand::Set(args)) => account::set(ctx, &args.tokens).await,
+        Command::Expense(args) => add::run(ctx, add::Direction::Expense, &args.tokens),
+        Command::Income(args) => add::run(ctx, add::Direction::Income, &args.tokens),
+        Command::List(args) => list::run(ctx, &args.tokens),
+        Command::Modify { id, args } => modify::run(ctx, id, &args.tokens),
+        Command::Delete { id } => delete::run(ctx, id),
+        Command::Labels => labels::run(ctx),
+        Command::Transfer(args) => transfer::run(ctx, &args.tokens),
+        Command::Link { a, b } => link::link(ctx, a, b),
+        Command::Unlink { id } => link::unlink(ctx, id),
+        Command::Balance(args) => balance::run(ctx, &args.tokens),
+        Command::Account(AccountCommand::Set(args)) => account::set(ctx, &args.tokens),
         Command::Import {
             file,
             profile,
             dry_run,
-        } => import::run(ctx, &file, &profile, dry_run).await,
-        Command::Recur(command) => recur::run(ctx, command).await,
+        } => import::run(ctx, &file, &profile, dry_run),
+        Command::Recur(command) => recur::run(ctx, command),
     }
 }
